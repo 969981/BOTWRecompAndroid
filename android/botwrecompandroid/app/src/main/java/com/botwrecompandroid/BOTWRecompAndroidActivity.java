@@ -212,6 +212,7 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
     // A .bnp (BCML mod) unpacked into dir (runtime/bnp.h bnp_unpack): "" done, else why not (English, for the menu)
     private static native String nativeBnpUnpack(String bnp, String dir);
     private static native void nativeLogFolderPicked(String name);
+    private static native void nativeLogSync();
 
     private static native String nativeSaveDir();  // (this version's save_0, absolute)
     private static native void nativeSaveDone(int result, String detail);
@@ -305,6 +306,11 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
 
     @Override
     protected void onPause() {
+        try {
+            nativeLogSync();  // (the log file closed and opened again: some providers write it out only on close, #634)
+        } catch (Throwable t) {
+            Log.w(TAG, "log sync", t);
+        }
         stats.removeCallbacks(report);
         if (coopVoiceTest != null) coopVoiceTest.close();
         if (coopVoiceRoom != null) coopVoiceRoom.foreground(false);
@@ -455,6 +461,29 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             } catch (Exception e) {
                 Log.e(TAG, "folder picker: " + e);
                 nativeImportDone(1);
+            }
+        });
+    }
+
+    // The access to all files (Android 11+), what reads game files used in place (runtime/ui/launcher.mm): HyperOS can
+    // take it back after an update (#712)
+    public static boolean allFilesAccess() {
+        return android.os.Build.VERSION.SDK_INT < 30 || android.os.Environment.isExternalStorageManager();
+    }
+
+    // Android's page for it, the app's own where the system has one
+    public static void openAllFilesAccess() {
+        if (android.os.Build.VERSION.SDK_INT < 30) return;
+        self.runOnUiThread(() -> {
+            try {
+                self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                        Uri.parse("package:" + self.getPackageName())));
+            } catch (Exception e) {
+                try {
+                    self.startActivity(new Intent(android.provider.Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                } catch (Exception e2) {
+                    Log.e(TAG, "all files access page: " + e2);
+                }
             }
         });
     }
@@ -732,9 +761,25 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
         return path.isEmpty() ? "/" : path;
     }
 
-    // A file descriptor to write the log to (native code owns it), -1 without a usable folder. first: the run's first
-    // open - the last run's log becomes the previous one and a new file starts; otherwise this run's is appended to.
-    public static int openLog(boolean first) {
+    // A file descriptor to write the log to, -1 without a usable folder. first: the run's first open - the last run's
+    // log becomes the previous one and a new file starts; otherwise this run's is appended to. The descriptor stays
+    // logPfd's until closeLog (native code writes to a dup): detachFd() tells a provider that waits for close() that
+    // there will be none, and HarmonyOS's Android layer then left the file at 0 KB (#634). Native code closes it and
+    // opens it again every few seconds and when the app goes to the background (runtime/platform/android.c).
+    private static android.os.ParcelFileDescriptor logPfd;
+
+    public static synchronized void closeLog() {
+        if (logPfd == null) return;
+        try {
+            logPfd.close();
+        } catch (Exception e) {
+            Log.w(TAG, "closing the log file", e);
+        }
+        logPfd = null;
+    }
+
+    public static synchronized int openLog(boolean first) {
+        closeLog();
         Uri tree = logTree();
         if (tree == null) return -1;
         try {
@@ -750,8 +795,18 @@ public class BOTWRecompAndroidActivity extends SDLActivity {
             Uri file = cur != null ? DocumentsContract.buildDocumentUriUsingTree(tree, cur.id)
                 : DocumentsContract.createDocument(cr, DocumentsContract.buildDocumentUriUsingTree(tree, treeId), "text/plain", LOG_NAME);
             if (file == null) return -1;
-            android.os.ParcelFileDescriptor pfd = cr.openFileDescriptor(file, first ? "wt" : "wa");
-            return pfd == null ? -1 : pfd.detachFd();
+            android.os.ParcelFileDescriptor pfd = null;
+            for (String mode : first ? new String[] {"wt", "w"} : new String[] {"wa", "rw"}) {  // (not every provider takes "wt" / "wa")
+                try {
+                    pfd = cr.openFileDescriptor(file, mode);
+                } catch (Exception e) {
+                    Log.w(TAG, "log file mode " + mode + ": " + e);
+                }
+                if (pfd != null) break;
+            }
+            if (pfd == null) return -1;
+            logPfd = pfd;
+            return pfd.getFd();
         } catch (Exception e) {
             Log.w(TAG, "log file in the picked folder", e);
             return -1;

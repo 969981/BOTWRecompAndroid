@@ -610,7 +610,8 @@ void vk_pace_frame(void) {
         // ms: 17-20 fps at any quality where 0.2.6 held 30 (Mali-G925, #89; 0.2.9 brought the 33 ms budget)
         bool fixed30 = fps_mode_now() == 1 && AB("adpf30") != 1;
         uint64_t budget = fps_mode_now() == 3 ? 37500000ull  // (Frame rate 20: 20 fps's, three quarters)
-                          : (follow && pace_slow) || fixed30 ? 25000000ull : 16666667ull;
+                          : (follow && pace_slow) || fixed30 ? 25000000ull
+                          : fps_mode_now() == 5 ? 8333333ull : 16666667ull;  // (Frame rate 120: 120 fps's)
         static double budget30 = -1;  // (LARECOMP_ADPF30_MS=<ms>, a test: the 30 fps budget instead of 25 ms)
         if (budget30 < 0) budget30 = getenv("LARECOMP_ADPF30_MS") ? atof(getenv("LARECOMP_ADPF30_MS")) : 0;
         if (budget30 > 0 && budget == 25000000ull) budget = (uint64_t)(budget30 * 1e6);
@@ -693,11 +694,10 @@ void vk_pace_frame(void) {
     idx = (idx + 1) % 60;
     if (!pace_on) return;  // (measured and counted all the same: LARECOMP_LOG_PACE, the stats)
 #ifdef __ANDROID__
-    if (fps_mode_now()) {  // (Video: Frame rate 20 / 30 / 40-45 / 60) fixed: no measuring, no trials
-        extern int vk_between_fps(void);
+    if (fps_mode_now()) {  // (Video: Frame rate 20 / 30 / 40-45 / 60 / 120) fixed: no measuring, no trials
         bool slow = fps_mode_now() == 1 || fps_mode_now() == 3;
-        if (slow != pace_slow)
-            LOG("[pace] frame rate set to %d fps\n", fps_mode_now() == 3 ? 20 : slow ? 30 : fps_mode_now() == 4 ? vk_between_fps() : 60);
+        static int logged_fps;
+        if (slow != pace_slow || fps_mode_fps() != logged_fps) LOG("[pace] frame rate set to %d fps\n", logged_fps = fps_mode_fps());
         pace_slow = slow;
         return;
     }
@@ -764,7 +764,7 @@ static uint64_t pace_end_counter(const uint64_t *start_entry, const uint64_t *en
     static int fast = -1;
     if (fast < 0) fast = getenv("LARECOMP_FAST_COUNTERS") ? atoi(getenv("LARECOMP_FAST_COUNTERS")) : 0;
     // (Frame rate 45 as 60: the game in its 60 fps way)
-    if ((!pace_slow && pace_on > 0 && (fast || fps_mode_now() == 2 || fps_mode_now() == 4)) || fast == 2) {  // (2: with LARECOMP_PACE=0 too, a test)
+    if ((!pace_slow && pace_on > 0 && (fast || fps_mode_now() == 2 || fps_mode_now() == 4 || fps_mode_now() == 5)) || fast == 2) {  // (2: with LARECOMP_PACE=0 too, a test)
         uint64_t max = start_entry[1] + ns_to_gpu_ticks(PACE_FAST_NS);
         return value > max ? max : value;
     }
@@ -3709,6 +3709,12 @@ static void translate_program(void *arg) {
         p->fkey.vs_out_mask = p->vi->out_mask;
         p->fi = maxwell_translate_bounded((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1], p->const_bytes[1], STAGE_FRAGMENT, &p->fkey);
         p->fs_out_mask = p->fi ? p->fi->out_mask : 0;
+        if (p->fi && p->fi->msl && p->fi->linear_input_mask) {
+            p->vkey.linear_output_mask = p->fi->linear_input_mask;
+            maxwell_free(p->vi);
+            p->vi = maxwell_translate_bounded((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0],
+                                              p->const_bytes[0], STAGE_VERTEX, &p->vkey);
+        }
     }
     pthread_mutex_unlock(&translate_lock);
     if (!p->vi->msl) {
@@ -3789,7 +3795,7 @@ static void translate_program(void *arg) {
     p->fs_gather = gather_slot >= 0 && gather_slot < p->fi->ntex && gather_slot < 64 ? (uint8_t)(2 + gather_slot) : 1;
     save_glsl(p->vi->msl, p->code[0], "vs");
     save_glsl(p->fi->msl, p->code[1], "fs");
-    if (meta_cache_on()) {
+    if (meta_cache_on() && !p->fkey.emulate_linear_inputs) {
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, vs_tf,
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
@@ -3939,7 +3945,16 @@ static Prog *get_program(NvnProgram *np, ShaderKey *vkey, ShaderKey *fkey, bool 
     }
     p->vkey = *vkey;
     p->fkey = *fkey;
-    if (meta_cache_on()) {
+#ifdef __ANDROID__
+    // Proprietary Mali G1-Ultra r54p1: native noperspective corrupted the UI color
+    // interpolation in 64-pixel regions. Use the equivalent weighted varying for every
+    // affected graphics program, comparing exact translated GLSL in the SPIR-V cache.
+    p->fkey.emulate_linear_inputs = vk_driver_is_mali() && strstr(g_vk.props.deviceName, "Mali-G1-Ultra") &&
+            maxwell_screen_linear_mask((const uint8_t *)(uintptr_t)p->code[1], p->cmax[1]);
+#endif
+    // For these pairs the emitted vertex code depends on the translated fragment inputs,
+    // so a metadata cache keyed by either stage alone cannot serve the unweighted vertex.
+    if (meta_cache_on() && !p->fkey.emulate_linear_inputs) {
         p->meta_key_ok[0] = mw_stage_key((const uint8_t *)(uintptr_t)p->code[0], p->cmax[0], p->const_bytes[0],
                                           STAGE_VERTEX, &p->vkey, current_trans_flags(STAGE_VERTEX),
                                           HEAP_BASE, HEAP_MAX, MW_META_BUILD_ID, &p->meta_h1[0], &p->meta_h2[0]);
@@ -4265,6 +4280,7 @@ typedef struct {
     uint64_t seq;        // and that submission (pipe_evict)
     bool evicted;        // its VkPipeline destroyed by pipe_evict: built again at its next use
     uint32_t retry_s;    // (failed for lack of memory) built again at its first use from then on (g_exec_s), 0: never
+    uint8_t oom_tries;   // how often it failed so, one after the other
 #ifdef __ANDROID__
     bool prewarmed;
 #endif
@@ -4273,6 +4289,11 @@ typedef struct {
 // pipe_keep says. Before, the failure was for good - its draws dropped for the rest of the session: 15 failed with
 // VK_ERROR_OUT_OF_DEVICE_MEMORY and ~25k draws skipped every 2 s until the game crashed a few seconds later (#520).
 static _Atomic int pipe_oom;
+// The vertex binding of a stream in a pipeline that reads the streams `used`: its number, or its place among them where
+// the driver wants no gaps (g_vk.vb_compact).
+static inline uint32_t vb_slot(uint32_t used, uint32_t s) {
+    return g_vk.vb_compact ? (uint32_t)__builtin_popcount(used & ((1u << s) - 1)) : s;
+}
 static VkObjectCache pipe_cache;
 static _Atomic size_t pipeline_keys;
 static Pipe *last_pipeline;  // (draw_'s: the previous draw's, reused when nothing changed)
@@ -4483,12 +4504,13 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     if (!g_vk.dyn_vi) {
         uint32_t na = 0, nb = 0, nd = 0;
         for (int i = 0; i < 32; i++)
-            if (k->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, k->attr_bind[i], k->attr_fmt[i], k->attr_off[i]};
+            if (k->attr_mask & (1u << i)) va[na++] = (VkVertexInputAttributeDescription){(uint32_t)i, vb_slot(k->used_streams, k->attr_bind[i]), k->attr_fmt[i], k->attr_off[i]};
         for (uint32_t s = 0; s < 17; s++) {
             if (!(k->used_streams & (1u << s))) continue;
             bool inst = k->divisor[s] != 0;
-            vb[nb++] = (VkVertexInputBindingDescription){s, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
-            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){s, k->divisor[s]};
+            uint32_t slot = vb_slot(k->used_streams, s);
+            vb[nb++] = (VkVertexInputBindingDescription){slot, k->stride[s], inst ? VK_VERTEX_INPUT_RATE_INSTANCE : VK_VERTEX_INPUT_RATE_VERTEX};
+            if (inst && k->divisor[s] > 1 && g_vk.divisor) vd[nd++] = (VkVertexInputBindingDivisorDescriptionEXT){slot, k->divisor[s]};
         }
         dvi.vertexBindingDivisorCount = nd;
         dvi.pVertexBindingDivisors = vd;
@@ -4637,17 +4659,25 @@ static bool build_pipeline_ex(Pipe *pp, bool cache_only) {
     }
 #endif
     atomic_fetch_add(&stat_compiles, 1);
-    if (r == VK_SUCCESS) atomic_fetch_add(&live_gpipes, 1);
+    if (r == VK_SUCCESS) {
+        atomic_fetch_add(&live_gpipes, 1);
+        pp->oom_tries = 0;
+    }
     if (r != VK_SUCCESS) {  // (each failing key once: its draws are dropped - for lack of memory, until a retry)
         static int n;
-        bool mem = r == VK_ERROR_OUT_OF_DEVICE_MEMORY || r == VK_ERROR_OUT_OF_HOST_MEMORY;
+        // Out of host memory again after the unused pipelines were freed: some drivers say it of a pipeline they can't
+        // build at all (Maleoon, #636). It is tried again later and later, and frees nothing more.
+        bool host = r == VK_ERROR_OUT_OF_HOST_MEMORY, mem = host || r == VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        if (mem && pp->oom_tries < 8) pp->oom_tries++;
+        uint32_t wait = host ? 5u << (pp->oom_tries - 1) : 5;  // (s: 5, 10 ... 640)
+        bool free_unused = mem && !(host && pp->oom_tries > 1);
+        char what[96] = "";
+        if (mem) snprintf(what, sizeof what, " - out of memory%s, built again in %u s",
+                          free_unused ? ": unused pipelines freed" : "", wait);
         if (n++ < 20) LOG("[vk] graphics pipeline failed (%d): vs %llx fs %llx%s\n", (int)r,
-                          (unsigned long long)k->prog->code[0], (unsigned long long)k->prog->code[1],
-                          mem ? " - out of memory: unused pipelines freed, built again in 5 s" : "");
-        if (mem) {
-            pp->retry_s = g_exec_s + 5;
-            atomic_store(&pipe_oom, 1);
-        }
+                          (unsigned long long)k->prog->code[0], (unsigned long long)k->prog->code[1], what);
+        if (mem) pp->retry_s = g_exec_s + wait;
+        if (free_unused) atomic_store(&pipe_oom, 1);
     }
     signal_build_done(&pp->state, r == VK_SUCCESS ? 1 : 2);
     return r == VK_SUCCESS;
@@ -9578,6 +9608,7 @@ static void draw_(CmdRec *r, bool indexed) {
     const uint32_t *vi_divisors = g_vk.dyn_vi ? cur_vi.divisor : pp->k.divisor;
     for (int s = 0; s < 17; s++) {
         if (!(used_streams & (1u << s))) continue;
+        uint32_t slot = vb_slot(used_streams, (uint32_t)s);
         VkSpan sp;
         if (s == ZERO_BINDING) {
             static const float zero[4] = {0, 0, 0, 1};
@@ -9598,16 +9629,16 @@ static void draw_(CmdRec *r, bool indexed) {
                 memcpy(sp.ptr, (const void *)(uintptr_t)v.addr, v.size);
                 memset((uint8_t *)sp.ptr + v.size, 0, reach - v.size);
                 VkDeviceSize zoff = sp.off;
-                if (!(ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == zoff)) {
-                    ss.vb[s] = sp.buf; ss.vo[s] = zoff; ss.vb_known |= 1u << s;
-                    vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &zoff);
+                if (!(ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == zoff)) {
+                    ss.vb[slot] = sp.buf; ss.vo[slot] = zoff; ss.vb_known |= 1u << slot;
+                    vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &zoff);
                 }
                 continue;
             }
             if (v.addr && v.size && guest_direct(v.addr, v.size, &dbuf, &doff)) {
-                if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == dbuf && ss.vo[s] == doff) continue;
-                ss.vb[s] = dbuf; ss.vo[s] = doff; ss.vb_known |= 1u << s;
-                vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &dbuf, &doff);
+                if (ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == dbuf && ss.vo[slot] == doff) continue;
+                ss.vb[slot] = dbuf; ss.vo[slot] = doff; ss.vb_known |= 1u << slot;
+                vkCmdBindVertexBuffers(cb, slot, 1, &dbuf, &doff);
                 continue;
             }
             if (scan_src) {  // copying after all: the index scan bounds the copy
@@ -9626,9 +9657,9 @@ static void draw_(CmdRec *r, bool indexed) {
             else sp = guest_copy(v.addr, need ? need : 16);
         }
         VkDeviceSize off = sp.off;
-        if (ss_on && (ss.vb_known >> s & 1) && ss.vb[s] == sp.buf && ss.vo[s] == off) continue;
-        ss.vb[s] = sp.buf; ss.vo[s] = off; ss.vb_known |= 1u << s;
-        vkCmdBindVertexBuffers(cb, (uint32_t)s, 1, &sp.buf, &off);
+        if (ss_on && (ss.vb_known >> slot & 1) && ss.vb[slot] == sp.buf && ss.vo[slot] == off) continue;
+        ss.vb[slot] = sp.buf; ss.vo[slot] = off; ss.vb_known |= 1u << slot;
+        vkCmdBindVertexBuffers(cb, slot, 1, &sp.buf, &off);
     }
 
     if (prof) prof_vtx += SDL_GetTicksNS() - prof_t2_;
