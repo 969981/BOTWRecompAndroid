@@ -34,7 +34,7 @@ typedef struct {
     int aspect;          // ASPECT_*: unlocked = fill the window (wider/taller views), original = 16:9 with bars
     bool center_world_map;  // use the original map proportions on narrow landscape screens in Unlocked mode
     bool fullscreen;
-    int res_mode;        // RES_MATCH, 1..4 (N x the Switch's 1080p), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
+    int res_mode;        // RES_MATCH, 1..4 (N x the Switch's docked 900p scene), RES_DYNAMIC, RES_Q75/50/25 (share of the display)
     int upscaler;        // UPSCALE_*: how a lower internal resolution reaches the window (MetalFX: macOS, FSR 1: Windows)
     int out_lines;       // Output resolution: the final image (scene + HUD) at most this many lines, scaled up to the
                          // screen at the end (0: the screen's own; 1080 / 900 / 720; OUT_AUTO: 1080 on taller
@@ -45,6 +45,10 @@ typedef struct {
     float color_saturation, color_contrast, color_brightness;  // Video > Color: a last post pass (1 / 1 / 1: off)
     bool shadows;        // the game's shadows drawn (off: their draws skipped - a flatter picture, a little less GPU
                          // work; vulkan/exec.c)
+    // Video > Effects: the game's post effects, each drawn or left out (vulkan/exec.c, by fragment-shader hash: BOTW
+    // 1.9.0's / 1.8.2's programs, SavageWind's): the bloom's glow, the distance blur, the ambient occlusion, the light
+    // lamps / torches / fires cast around them, the light shafts. Off: less GPU work - for GPU-bound phones (Mali)
+    bool bloom, depth_of_field, ambient_occlusion, local_lights, light_shafts;
     float volume;        // master volume, 1 = 100%
     int music_volume;    // percent of the game's music group volume at boot
     int effects_volume;  // percent of the game's effects group volume at boot

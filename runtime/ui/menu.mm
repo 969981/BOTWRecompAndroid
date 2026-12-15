@@ -747,6 +747,29 @@ static void tab_display(void) {
                "The game's shadows: of the sun, of Link and of everything around. Off: none are drawn - the picture is "
                "flatter and evenly lit, for a little less GPU work each frame; only worth it on a phone at its limit. "
                "Applies at once.");
+    {   // Effects (settings.h; vulkan/effects.h): the game's post effects, each one drawn or left out. Folded by default
+        static bool fx_open;
+        opt_indent(1);
+        if (opt_action("Effects", fx_open ? "Hide" : "Show",
+                       "The game's light and blur effects, each one on or off: turned off, it isn't drawn - a plainer "
+                       "picture for less GPU work. For phones that can't keep up, Mali ones above all. Applies at once."))
+            fx_open = !fx_open;
+        if (fx_open) {
+            opt_toggle("Bloom", &g_settings.bloom, true,
+                       "The glow around bright things: the sun, fire, glowing eyes and lit Sheikah blue. Off: no glow.");
+            opt_toggle("Depth of field", &g_settings.depth_of_field, true,
+                       "The blur over faraway places. Off: the distance is as sharp as what's near.");
+            opt_toggle("Ambient occlusion", &g_settings.ambient_occlusion, true,
+                       "The soft darkening in corners, under rocks and where things meet the ground. Off: flatter, a "
+                       "little brighter.");
+            opt_toggle("Lamp and torch light", &g_settings.local_lights, true,
+                       "The light that lamps, torches and fires cast on what's around them. Off: the flames still glow, "
+                       "but don't light their surroundings.");
+            opt_toggle("Light shafts", &g_settings.light_shafts, true,
+                       "The beams of light through trees, clouds and openings.");
+        }
+        opt_indent(-1);
+    }
     {   // Frame generation (vulkan/lsfg/lsfg_present.c): Lossless Scaling's LSFG with the player's own Lossless.dll
         const char *why = "";
         int st = vk_fg_status(&why);
@@ -889,15 +912,19 @@ static void tab_display(void) {
         for (int i = 0; i < NFILTER; i++) if (filter_id[i] == g_settings.scale_filter) fi = i;
         const char *fd = "How the GPU resizes the final image - the 3D scene and the HUD - to the screen when Output "
                          "resolution has fewer lines than it. Bilinear: smooth, the default. Bicubic: sharper edges and "
-                         "text, more GPU work: about 0.4 ms a frame on a Snapdragon 8 Elite at 2560 x 1440, but about 8 ms "
-                         "on a Mali-G68 at 1920 x 1080 (12.3 to 11.3 fps). Nearest neighbor: no smoothing, hard pixels, "
-                         "uneven at most sizes. AMD FSR 1: AMD FidelityFX's edge-aware upscaling and sharpening, the "
-                         "sharpest, two more passes over the whole screen: about 2 ms on a Snapdragon 8 Elite at 2560 x "
-                         "1440, but about 14 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (12.4 to 10.5 "
-                         "fps). The 3D scene's own upscale is the Upscaler's.";
+                         "text, more GPU work: about 0.5 ms a frame on a Snapdragon 8 Elite at 2560 x 1440 from 720p, "
+                         "about 1 ms from 1080p (its Auto), but about 8 ms on a Mali-G68 at 1920 x 1080 (12.3 to 11.3 fps). "
+                         "Nearest neighbor: no smoothing, hard pixels, uneven at most sizes. AMD FSR 1: AMD FidelityFX's "
+                         "edge-aware upscaling and sharpening, the sharpest, two more passes over the whole screen: about 2 "
+                         "ms on a Snapdragon 8 Elite at 2560 x 1440 from 720p, about 4 ms from 1080p (its Auto), but about "
+                         "14 ms on a Mali-G68 at 1920 x 1080, where it lowers the frame rate (12.4 to 10.5 fps). The 3D "
+                         "scene's own upscale is the Upscaler's.";
         // (BOTW 1.9.0, Native, Great Plateau, A/B in one run, 13/12: POCO F7 Ultra, Turnip, 720p output - the final
         // draw 0.10 ms bilinear / 0.48 bicubic, EASU + RCAS 1.7 ms, 59 fps either way; Redmi Note 12 Pro+, Mali-G68
-        // r32p1, 720p output: bicubic +7.8 ms, FSR 1 +14 ms, nearest and bilinear within noise)
+        // r32p1, 720p output: bicubic +7.8 ms, FSR 1 +14 ms, nearest and bilinear within noise. 14/12, POCO, Output
+        // Auto = 1080p: bicubic ~1.1 ms (2400 x 1080 -> 3200 x 1440 unlocked: ~1.4), EASU + RCAS ~3.8 ms (5.5-6.4),
+        // GPU profile of single frames; the whole frame's GPU time in the A/B rose less (bicubic +0.04-0.23 ms, FSR 1
+        // +0.3-1.3 ms); 57-59 fps either way, CPU-bound. With frame generation each game frame is drawn twice.)
         char fdm[2048];
         if (!vk_present_scaled()) {  // (drawn 1:1: the present's bilinear, the choice kept)
             snprintf(fdm, sizeof fdm, "%s\n\n%s", tr(fd), tr("Not used now: the final image already has your screen's resolution."));
@@ -1004,6 +1031,9 @@ static void tab_audio(void) {
 
 // Cheats (runtime/cheats.h, coop_cheats.inc): 1.9.0 only, in game only, off at every start and in a co-op room
 extern "C" bool coop_net_on(void);
+#ifdef __ANDROID__
+extern "C" void cheats_import_draw(void);
+#endif
 static void tab_cheats(void) {
     opt_begin("##cheats", ImGui::GetFontSize() / 34);
     opt_page("Cheats", "Change the game's rules while you play. They turn off when the app closes.", "Experimental");
@@ -1045,6 +1075,9 @@ static void tab_cheats(void) {
         if (opt_toggle(cheatvm_name(i), &v, false, d)) cheatvm_set(i, v);
         ImGui::PopID();
     }
+#ifdef __ANDROID__  // (the system file picker: where the app's folder can't be copied into, #735, #728 - ui/mods_tab.mm)
+    cheats_import_draw();
+#endif
     opt_end();
 }
 
@@ -1406,11 +1439,19 @@ static void tabs_body(float scale, bool in_game, void (*prelaunch)(float)) {
         float tx = c0.x + crest + 17 * k, ty = A.y + ht + (inner - id_h) * 0.5f;
         text(wdl, F_APP, ImVec2(tx, ty), col::app_label, "BOTWRecompAndroid", 0, 0, 1.2f);
         text(wdl, F_HEADER, ImVec2(tx, ty + lab_h + 2 * k), col::text_primary, tr("Settings"), 0, 0, -0.7f);
+        // the project's Discord server at the right end, the session before it
+        float right_x = B.x - hx, sy = A.y + ht + inner * 0.5f;
+        {
+            float dh = fminf(40 * k, inner);
+            ImVec2 dsz = discord_size(dh);
+            if (discord_button(ImVec2(right_x - dsz.x, sy - dh * 0.5f), dh)) SDL_OpenURL(DISCORD_INVITE);
+            right_x -= dsz.x + 20 * k;
+        }
         if (!nar) {
             const char *sess = tr(in_game ? "Game in progress" : "Before playing");
-            float sw = text_size(F_SESSION, sess).x, sy = A.y + ht + inner * 0.5f;
-            text(wdl, F_SESSION, ImVec2(B.x - hx - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
-            wdl->AddCircleFilled(ImVec2(B.x - hx - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
+            float sw = text_size(F_SESSION, sess).x;
+            text(wdl, F_SESSION, ImVec2(right_x - sw, sy - size(F_SESSION) * 0.5f), col::session_text, sess);
+            wdl->AddCircleFilled(ImVec2(right_x - sw - 8 * k - 3.5f * k, sy), 3.5f * k, col::status_online, 12);
         }
         wdl->AddLine(ImVec2(wp.x, A.y + head_h), ImVec2(wp.x + ws.x, A.y + head_h), col::header_border, fmaxf(1, k));
     }
