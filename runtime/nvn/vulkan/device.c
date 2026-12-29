@@ -1440,14 +1440,15 @@ static VkPresentModeKHR present_mode(void) {
     // a throttled / captured / busy compositor slowed the whole game (4-21 fps with the GPU mostly idle; mailbox:
     // 60). No tearing. LARECOMP_VK_PRESENT=fifo|immediate|mailbox to choose.
     // Android: the start screen's "Wait for the screen (FIFO)" (g_settings.present_fifo); its Automatic is FIFO on
-    // Adreno 7xx, where with MAILBOX the picture froze for seconds at a time while the game ran on and its audio
-    // played (#367, Adreno 730: FIFO ended it).
+    // Adreno 7xx and 8xx (vk_fifo_auto), where with MAILBOX the picture froze for seconds at a time while the game ran
+    // on and its audio played (#367, Adreno 730; an Adreno 830 on HyperOS 4, 2026-12-29: up to 54 s, SurfaceFlinger
+    // logging "Buffer processing hung ... due to QTI frame early check"). FIFO ended it on both.
     const char *e = getenv("LARECOMP_VK_PRESENT");
     bool fifo = false;
 #ifdef __ANDROID__
     if (!e) {
-        extern bool vk_adreno_7xx(const char *name);
-        fifo = g_settings.present_fifo < 0 ? vk_adreno_7xx(g_vk.props.deviceName) : g_settings.present_fifo != 0;
+        extern bool vk_fifo_auto(const char *name);
+        fifo = g_settings.present_fifo < 0 ? vk_fifo_auto(g_vk.props.deviceName) : g_settings.present_fifo != 0;
     }
     // (Frame rate 120, Automatic: FIFO - its queue holds the frame the pacer runs ahead, nvn/objects.c; with MAILBOX a
     // frame queued is replaced by the next and a late one shows late)
@@ -1495,7 +1496,8 @@ static void prerot_release(void) {  // (after g_vk.sc_views are destroyed: the l
 
 // Settings > Video > Output resolution's "Scaling to the screen: Display" (g_settings.out_display): the window images
 // at the final image's lines so the game draws its last pass and menus at that size and the display compositor scales
-// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests.
+// them up. LARECOMP_SWAP_H / LARECOMP_SWAP_AB / LARECOMP_SWAP_B_PREROTATE for in-run tests. Not on the start screen: it
+// draws at the window's size, so smaller images showed only its top left corner, the buttons outside.
 static bool swap_ab(void) {
     static int ab = -1;
     if (ab < 0) { const char *e = getenv("LARECOMP_SWAP_AB"); ab = e ? atoi(e) : 0; }
@@ -1508,6 +1510,8 @@ static bool swap_b_now(void) {
     return (SDL_GetTicks() - t0) / 1000 / (Uint64)atoi(getenv("LARECOMP_SWAP_AB")) % 2 == 1;
 }
 static int swap_lines(int screen_h) {
+    extern int g_start_screen;
+    if (g_start_screen) return 0;
     static int env = -1;
     if (env < 0) { const char *e = getenv("LARECOMP_SWAP_H"); env = e ? atoi(e) : 0; }
     if (env > 0) return env;
@@ -2884,13 +2888,13 @@ bool vk_adreno_8xx(const char *name) {
     int n = atoi(a);
     return n >= 800 && n < 900;
 }
-// An Adreno 7xx (the present mode's Automatic: present_mode, #367)
-bool vk_adreno_7xx(const char *name) {
+// An Adreno 7xx or 8xx: the present mode's Automatic is FIFO (present_mode, #367)
+bool vk_fifo_auto(const char *name) {
     const char *a = name ? strstr(name, "Adreno") : NULL;
     if (!a) return false;
     while (*a && (*a < '0' || *a > '9')) a++;
     int n = atoi(a);
-    return n >= 700 && n < 800;
+    return n >= 700 && n < 900;
 }
 // A Turnip path's setting (-1 Automatic, 1 on, 0 off) for this GPU
 bool vk_turnip_path_on(int setting) { return setting < 0 ? vk_adreno_8xx(g_vk.props.deviceName) : setting != 0; }
